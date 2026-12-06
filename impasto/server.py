@@ -20,7 +20,8 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, bambu, collision, generate, merge, parse, printer, surface
+from . import __version__, accounts, bambu, coat, collision, generate, merge, parse, printer, stages, surface
+from .accounts import root, work
 from .i18n import LANG, language_from, t as T
 
 from .paths import DATA, WEB
@@ -31,9 +32,26 @@ app = FastAPI(title="Impasto", version=__version__)
 app.add_middleware(GZipMiddleware, minimum_size=2048)
 
 
+accounts.migrate_legacy()
+accounts.start_cleanup()
+
+_PRINTER_PATH = re.compile(r"^/api/(printer(/.*)?|job/[^/]+/send)$")
+
+
 @app.middleware("http")
 async def no_stale_assets(request, call_next):
     LANG.set(language_from(request.headers))
+    p0 = request.url.path
+    if p0.startswith("/api/_ops/"):
+        # operations (dashboard, account deletion): own header, the gateway never sets it
+        if not accounts.same_key(request.headers.get("x-impasto-ops")):
+            return JSONResponse({"detail": "forbidden"}, status_code=403)
+    elif p0.startswith("/api/"):
+        err = accounts.bind(request.headers)
+        if err:
+            return JSONResponse({"detail": err}, status_code=403)
+        if not accounts.PRINTER and _PRINTER_PATH.match(p0):
+            return JSONResponse({"detail": "no printer"}, status_code=404)
     resp = await call_next(request)
     p = request.url.path
     if not p.startswith("/api/") and not p.startswith("/vendor/"):
@@ -42,36 +60,49 @@ async def no_stale_assets(request, call_next):
 
 
 class Session:
-    def __init__(self, fid: str, plate: int):
+    def __init__(self, fid: str, plate: int, d: Path):
         self.fid = fid
         self.plate = plate
+        self.dir = d
         self.lock = threading.Lock()
-        src = DATA / fid / "source.bin"
-        meta = json.loads((DATA / fid / "meta.json").read_text())
+        meta = json.loads((d / "meta.json").read_text())
         self.filename = meta["filename"]
-        self.job = bambu.load_bytes(src.read_bytes(), self.filename, plate if meta["kind"] == "3mf" else None)
-        self.tp = parse.parse(self.job.lines, self.job.exec_start, self.job.insert_at)
-        self.grid = surface.heightmap(self.tp)
+        self.kind = meta["kind"]
+        self.meta = meta
+        if self.kind == "surface":
+            # height map from the model, configuration from a sliced profile (see coat.py)
+            self.grid = coat.load_surface(d)
+            self.job = coat.profile_job(meta["profile"], int(meta.get("profile_plate", 1)),
+                                        meta.get("filaments"))
+            self.tp = coat.surface_toolpaths(self.grid, coat.top_slot(self.grid))
+        else:
+            src = d / "source.bin"
+            self.job = bambu.load_bytes(src.read_bytes(), self.filename, plate if meta["kind"] == "3mf" else None)
+            self.tp = parse.parse(self.job.lines, self.job.exec_start, self.job.insert_at)
+            self.grid = surface.heightmap(self.tp)
         surface.analyze(self.grid)
         self.result: generate.Result | None = None
         self.result_params: dict | None = None
 
 
-_sessions: "OrderedDict[tuple[str, int], Session]" = OrderedDict()
+_sessions: "OrderedDict[tuple[int, str, int], Session]" = OrderedDict()
 _slock = threading.Lock()
 
 
 def get_session(fid: str, plate: int) -> Session:
-    if not re.fullmatch(r"[0-9a-f]{12}", fid) or not (DATA / fid / "meta.json").exists():
+    d = root() / fid
+    if not re.fullmatch(r"[0-9a-f]{12}", fid) or not (d / "meta.json").exists():
         raise HTTPException(404, T("error.file_not_found"))
-    key = (fid, plate)
+    accounts.touch(d)
+    key = (accounts.current()[0], fid, plate)
     with _slock:
         s = _sessions.get(key)
         if s is not None:
             _sessions.move_to_end(key)
             return s
     try:
-        s = Session(fid, plate)
+        with work("load"):
+            s = Session(fid, plate, d)
     except ValueError as ex:
         raise HTTPException(400, str(ex))
     with _slock:
@@ -85,16 +116,29 @@ def get_session(fid: str, plate: int) -> Session:
 
 @app.get("/api/version")
 def version():
-    return {"version": __version__}
+    return {"version": __version__, "printer": accounts.PRINTER, "accounts": accounts.MULTI,
+            "limits": accounts.limits() if accounts.MULTI else None,
+            "retention_days": accounts.RETENTION_DAYS if accounts.MULTI and not accounts.is_operator() else None}
 
 
 @app.post("/api/upload")
 async def upload(file: UploadFile = File(...)):
-    data = await file.read()
+    limit = accounts.upload_limit_bytes()
+    chunks, n = [], 0
+    while True:
+        c = await file.read(1 << 20)
+        if not c:
+            break
+        n += len(c)
+        if n > limit:
+            raise HTTPException(413, T("error.too_large", mb=limit // (1024 * 1024)))
+        chunks.append(c)
+    data = b"".join(chunks)
     if not data:
         raise HTTPException(400, T("error.empty_file"))
     fid = hashlib.sha1(data).hexdigest()[:12]
-    d = DATA / fid
+    accounts.check_room(len(data), fid)
+    d = root() / fid
     d.mkdir(exist_ok=True)
     kind = "3mf" if data[:2] == b"PK" else "gcode"
     plates = [1]
@@ -113,16 +157,21 @@ async def upload(file: UploadFile = File(...)):
     meta = {"id": fid, "filename": file.filename or "upload.gcode", "kind": kind, "plates": plates,
             "size": len(data), "uploaded": time.time()}
     (d / "meta.json").write_text(json.dumps(meta))
+    accounts.record({"t": round(time.time(), 1), "u": accounts.current()[0], "op": accounts.is_operator(),
+                     "kind": "upload", "cpu": 0.0, "wall": 0.0, "wait": 0.0, "bytes": len(data), "ok": True}) \
+        if accounts.MULTI else None
     return meta
 
 
 @app.get("/api/files")
-def files():
+def files(all: bool = False):
     out = []
-    for m in DATA.glob("*/meta.json"):
+    for m in root().glob("*/meta.json"):
         try:
             meta = json.loads(m.read_text())
         except Exception:
+            continue
+        if meta.get("kind") == "surface" and not all:   # coat previews of a design tool
             continue
         meta["designs"] = sorted(p.stem.replace("design_", "") for p in m.parent.glob("design_*.json"))
         out.append(meta)
@@ -134,11 +183,12 @@ def files():
 def delete_file(fid: str):
     if not re.fullmatch(r"[0-9a-f]{12}", fid):
         raise HTTPException(404)
-    d = DATA / fid
+    d = root() / fid
     if d.exists():
         shutil.rmtree(d)
+    uid = accounts.current()[0]
     with _slock:
-        for k in [k for k in _sessions if k[0] == fid]:
+        for k in [k for k in _sessions if k[0] == uid and k[1] == fid]:
             _sessions.pop(k)
     return {"ok": True}
 
@@ -160,7 +210,8 @@ def job_info(fid: str, plate: int = 1):
             "temp": temps[i] if i < len(temps) else 0, "used": i in used} for i in range(j.n_filaments)]
     feats = tp.features
     return {
-        "id": fid, "plate": plate, "filename": s.filename,
+        "id": fid, "plate": plate, "filename": s.filename, "kind": s.kind,
+        "source": s.meta.get("source"), "profile": s.meta.get("profile"),
         "printer": j.raw("printer_model"), "nozzle": j.float_at("nozzle_diameter", 0, 0.4),
         "grid": g.meta(), "filaments": fil, "last_filament": tp.last_filament,
         "max_z": tp.max_z, "layers": len(tp.layer_z), "layer_z": tp.layer_z[-5:],
@@ -188,7 +239,8 @@ def job_grid(fid: str, plate: int = 1, sigma: float = 0.6, tip: float = 0.3):
         sigma = float(np.clip(sigma, 0.1, 5.0))
         tip = float(np.clip(tip, 0.0, 2.0))
         if abs(g.sigma - sigma) > 1e-6 or abs(g.tip_r - tip) > 1e-6:
-            surface.analyze(g, sigma, tip)
+            with work("analyze"):
+                surface.analyze(g, sigma, tip)
             s.result = None
         H = np.nan_to_num(g.H, nan=-1.0).astype(np.float32)
         ZN = np.nan_to_num(g.ZN, nan=-1.0).astype(np.float32)
@@ -231,31 +283,36 @@ def job_generate(fid: str, plate: int = 1, body: dict = Body(...)):
     if not paths:
         raise HTTPException(400, T("error.no_paths"))
     try:                                   # last request, for diagnosis
-        (DATA / fid / f"last_generate_{plate}.json").write_text(json.dumps(body))
+        (s.dir / f"last_generate_{plate}.json").write_text(json.dumps(body))
     except Exception:
         pass
-    with s.lock:
+    head_id = body.get("head")
+    staged = bool(params.staged) and s.kind != "surface" and len(s.tp.layer_z) > 1
+    stage_head = None
+    if staged:
+        # the stops are planned with the head profile: the selected one, else the printer's default
+        hid = head_id or collision.default_head(s.job.float_at("nozzle_diameter", 0, 0.4))
+        try:
+            stage_head = collision.load_head(hid)
+        except KeyError:
+            raise HTTPException(404, T("error.head_unknown", head=hid))
+    with s.lock, work("generate"):
         t0 = time.time()
         try:
-            res = generate.generate(s.job, s.tp, s.grid, paths, params)
+            if staged:
+                res = stages.generate_staged(s.job, s.tp, s.grid, paths, params, stage_head)
+            else:
+                res = generate.generate(s.job, s.tp, s.grid, paths, params)
         except Exception as ex:  # surface template errors to the UI
             raise HTTPException(500, T("error.generate_failed", ex=ex))
         s.result = res
         s.result_params = params.__dict__
-    stats = _jsonable(res.stats)
-    stats["gen_ms"] = int((time.time() - t0) * 1000)
-    stats["usage"] = _jsonable(merge.usage(s.job, res))
-    coll = None
-    head_id = body.get("head")
-    if head_id:
-        t1 = time.time()
-        try:
-            coll = collision.check(s.grid, res.moves, collision.load_head(head_id),
-                                   tip_tol=max(0.0, -float(params.z_offset)) + 0.1)
-        except KeyError:
-            raise HTTPException(404, T("error.head_unknown", head=head_id))
-        stats["collisions"] = coll["count"]
-        stats["coll_ms"] = int((time.time() - t1) * 1000)
+        stats = _jsonable(res.stats)
+        stats["gen_ms"] = int((time.time() - t0) * 1000)
+        stats["usage"] = _jsonable(merge.usage(s.job, res))
+        coll = _collisions(s, res, params, head_id, stats) if head_id else None
+    if staged:
+        stats["stage_head"] = stage_head.get("id")
     return {
         "stats": stats,
         "collisions": coll,
@@ -267,6 +324,34 @@ def job_generate(fid: str, plate: int = 1, body: dict = Body(...)):
         "touches": np.round(res.touches, 3).tolist() if res.touches is not None else [],
         "lines": res.gcode.count("\n"),
     }
+
+
+def _collisions(s, res, params, head_id, stats):
+    """every stop against the part as it stands at that layer change"""
+    t1 = time.time()
+    try:
+        head = collision.load_head(head_id)
+    except KeyError:
+        raise HTTPException(404, T("error.head_unknown", head=head_id))
+    tol = max(0.0, -float(params.z_offset)) + 0.1
+    coll = None
+    for gs, a, b in stages.stage_grids(s.grid, res):
+        c = collision.check(gs, res.moves[a:b], head, tip_tol=tol)
+        for m in c["moves"]:
+            m["i"] += a
+        if coll is None:
+            coll = c
+        else:
+            coll["moves"] += c["moves"]
+            coll["count"] += c["count"]
+            coll["extrusion"] = coll.get("extrusion", 0) + c.get("extrusion", 0)
+            coll["boxes"] = sorted(set(coll["boxes"]) | set(c["boxes"]))
+            coll["box_names"] = list(dict.fromkeys(coll.get("box_names", []) + c.get("box_names", [])))
+            coll["max_depth"] = max(coll["max_depth"], c["max_depth"])
+            coll["markers"] = (coll["markers"] + c["markers"])[:2000]
+    stats["collisions"] = coll["count"]
+    stats["coll_ms"] = int((time.time() - t1) * 1000)
+    return coll
 
 
 @app.get("/api/heads")
@@ -297,9 +382,11 @@ def _jsonable(o):
 @app.get("/api/job/{fid}/export")
 def job_export(fid: str, plate: int = 1, fmt: str = "3mf"):
     s = get_session(fid, plate)
+    if s.kind == "surface":
+        raise HTTPException(409, T("error.surface_no_print"))
     if s.result is None:
         raise HTTPException(409, T("error.no_result"))
-    with s.lock:
+    with s.lock, work("export"):
         text = merge.merged_text(s.job, s.result)
         base = re.sub(r"(\.gcode)?(\.3mf)?$", "", s.filename, flags=re.I)
         if s.job.source_kind == "3mf":
@@ -318,7 +405,8 @@ def job_export(fid: str, plate: int = 1, fmt: str = "3mf"):
 
 EXPORT_KEYS = ("toolchanges", "purge_mm3", "time_s", "max_z", "stacked_mm", "elements", "travel_mm",
                "retracts", "short_travels", "wipe_mm", "coast_mm", "self_lift_mm", "slowed_mm",
-               "batches", "precedences", "touches", "touch_skipped", "length_mm", "filament_mm", "volume_mm3")
+               "batches", "precedences", "touches", "touch_skipped", "length_mm", "filament_mm", "volume_mm3",
+               "stages", "unreachable_mm", "stage_splits", "stage_warnings")
 
 
 def export_record(s, name: str, kind: str) -> dict:
@@ -337,7 +425,7 @@ def _log_export(fid: str, s, name: str, kind: str):
     so a print result can later be matched with the numbers that produced it"""
     try:
         rec = export_record(s, name, kind)
-        with open(DATA / fid / "exports.jsonl", "a") as fh:
+        with open(s.dir / "exports.jsonl", "a") as fh:
             fh.write(json.dumps(rec) + "\n")
     except Exception as ex:          # never let the log break an export
         print(f"[export-log] {ex}", flush=True)
@@ -345,7 +433,9 @@ def _log_export(fid: str, s, name: str, kind: str):
 
 @app.get("/api/job/{fid}/exports")
 def job_exports(fid: str, plate: int | None = None, limit: int = 50):
-    f = DATA / fid / "exports.jsonl"
+    if not re.fullmatch(r"[0-9a-f]{12}", fid):
+        raise HTTPException(404)
+    f = root() / fid / "exports.jsonl"
     if not f.exists():
         return []
     out = []
@@ -420,6 +510,8 @@ def printer_status():
 @app.post("/api/job/{fid}/send")
 def job_send(fid: str, plate: int = 1, body: dict = Body(default={})):
     s = get_session(fid, plate)
+    if s.kind == "surface":
+        raise HTTPException(409, T("error.surface_no_print"))
     d = printer.load_settings()
     ip = (body.get("ip") or d.get("ip") or "").strip()
     code = (body.get("code") or d.get("code") or "").strip()
@@ -487,12 +579,105 @@ def job_send(fid: str, plate: int = 1, body: dict = Body(default={})):
     return out
 
 
+# ---------------------------------------------------------------------------- coats
+# Surface jobs (a height map from a design tool, no G-code) and coats applied to sliced prints.
+
+@app.post("/api/surface")
+def surface_create(body: dict = Body(...)):
+    try:
+        g = body["grid"]
+        key = hashlib.sha1((g["H"] + (g.get("FIL") or "") + json.dumps(
+            [g["x0"], g["y0"], g["res"], g["nx"], g["ny"]])).encode()).hexdigest()[:12]
+    except Exception as ex:
+        raise HTTPException(400, T("error.bad_surface", ex=ex))
+    try:
+        prof, prof_plate = coat.pick_profile(body.get("profile"))
+    except ValueError:
+        raise HTTPException(409, T("error.no_profile"))
+    d = root() / key
+    accounts.check_room(len(g["H"]), key)
+    d.mkdir(exist_ok=True)
+    try:
+        with work("surface", len(g["H"])):
+            gm = coat.save_surface(d, body)
+    except Exception as ex:
+        shutil.rmtree(d, ignore_errors=True)
+        raise HTTPException(400, T("error.bad_surface", ex=ex))
+    name = re.sub(r"[^\w. -]+", "_", str(body.get("name") or "surface"))[:80]
+    meta = {"id": key, "filename": name, "kind": "surface", "plates": [1], "size": 0,
+            "uploaded": time.time(), "profile": prof, "profile_plate": prof_plate,
+            "source": str(body.get("source") or "")[:60], "grid": gm,
+            "filaments": [{"color": str(f.get("color") or "#888888")[:9], "name": str(f.get("name") or "")[:40]}
+                          for f in (body.get("filaments") or [])[:16] if isinstance(f, dict)]}
+    (d / "meta.json").write_text(json.dumps(meta))
+    with _slock:                       # a re-sent surface replaces the cached session
+        _sessions.pop((accounts.current()[0], key, 1), None)
+    return meta
+
+
+@app.get("/api/job/{fid}/reference")
+def job_reference(fid: str, plate: int = 1):
+    """Coarse height map stored with a coat (for finding the part after slicing)."""
+    s = get_session(fid, plate)
+    return coat.reference(s.grid)
+
+
+@app.post("/api/job/{fid}/coats")
+def job_apply_coats(fid: str, plate: int = 1, body: dict = Body(...)):
+    """Put one or more coats onto this (sliced) job: each is located on the bed by its
+    reference map, shifted, its filament slots mapped by colour; all are merged into the
+    job's design (later coats on top). With save=false only the check is returned."""
+    s = get_session(fid, plate)
+    coats = body.get("coats") or []
+    if not coats:
+        raise HTTPException(400, T("error.no_paths"))
+    job_colors = s.job.strings("filament_colour")
+    placed, report = [], []
+    with work("coats"):
+        _place_coats(s, coats, job_colors, placed, report)
+    design = coat.merge_coats(placed)
+    return _save_coats(fid, plate, s, body, design, report)
+
+
+def _place_coats(s, coats, job_colors, placed, report):
+    for c in coats:
+        ref = c.get("ref")
+        reg = coat.register(s.grid, ref) if ref else {"ok": False, "reason": "no reference"}
+        # only a confident match moves the coat; otherwise it stays where the design tool put it
+        dx, dy = (reg.get("dx", 0.0), reg.get("dy", 0.0)) if reg.get("ok") else (0.0, 0.0)
+        reg["shifted"] = bool(reg.get("ok") and reg.get("moved"))
+        slots = coat.slot_map(c.get("colors") or [], job_colors)
+        placed.append(coat.shift_design(c.get("design") or {}, dx, dy, slots))
+        report.append({"name": c.get("name"), **reg, "slots": slots,
+                       "elements": len((c.get("design") or {}).get("elements") or [])})
+
+
+def _save_coats(fid, plate, s, body, design, report):
+    backup = None
+    if body.get("save", True):
+        # the design this print had before is kept as a named variant (undo for "apply")
+        dp = _design_path(fid, plate)
+        if dp.exists():
+            try:
+                old = json.loads(dp.read_text())
+            except Exception:
+                old = None
+            if old and (old.get("elements") or []):
+                backup = time.strftime("vor Verzierung %Y-%m-%d %H-%M-%S")
+                vd = _variant_dir(fid, plate)
+                vd.mkdir(exist_ok=True)
+                (vd / f"{_slug(backup)}.json").write_text(json.dumps({"name": backup, "saved": time.time(), "design": old}))
+        dp.write_text(json.dumps(design))
+        s.result = None
+    return {"design": design, "coats": report, "backup": backup}
+
+
 # ---------------------------------------------------------------------------- designs
 
 def _design_path(fid: str, plate: int) -> Path:
     if not re.fullmatch(r"[0-9a-f]{12}", fid):
         raise HTTPException(404)
-    return DATA / fid / f"design_{plate}.json"
+    return root() / fid / f"design_{plate}.json"
 
 
 @app.get("/api/job/{fid}/design")
@@ -567,6 +752,27 @@ def delete_variant(fid: str, name: str, plate: int = 1):
     if p.exists():
         p.unlink()
     return {"ok": True}
+
+
+# ---------------------------------------------------------------------------- operations
+# Only with the X-Impasto-Ops key (middleware); the gateway never forwards these paths.
+
+@app.get("/api/_ops/stats")
+def ops_stats(days: float = 1.0):
+    return accounts.stats(float(np.clip(days, 0.01, 400)))
+
+
+@app.delete("/api/_ops/user/{uid}")
+def ops_delete_user(uid: int):
+    with _slock:
+        for k in [k for k in _sessions if k[0] == uid]:
+            _sessions.pop(k)
+    return accounts.delete_user(uid)
+
+
+@app.post("/api/_ops/cleanup")
+def ops_cleanup():
+    return accounts.cleanup()
 
 
 # ---------------------------------------------------------------------------- static

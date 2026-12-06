@@ -43,24 +43,36 @@ def usage(job: Job, res: Result) -> dict[int, dict]:
     return out
 
 
+def blocks_of(job: Job, res: Result) -> list[dict]:
+    """The blocks to insert: one at the end, or one per layer change of a staged result."""
+    st = getattr(res, "stages", None)
+    if st:
+        return sorted(st, key=lambda b: b["line"])
+    return [{"line": job.insert_at, "end": True, "gcode": res.gcode,
+             "time_s": float(res.stats.get("time_s", 0.0)), "max_z": float(res.max_z),
+             "layer": None, "slots": sorted(int(k) for k in (res.stats.get("filament_mm") or {}))}]
+
+
 def merged_lines(job: Job, res: Result) -> list[str]:
     lines = list(job.lines)
-    extra_s = float(res.stats.get("time_s", 0.0))
+    blocks = blocks_of(job, res)
+    extra_s = sum(b["time_s"] for b in blocks)
     extra_min = int(math.ceil(extra_s / 60.0))
     use = usage(job, res)
+    end_blk = next((b for b in blocks if b["end"]), None)
 
     # ---- header ------------------------------------------------------------
     for i in range(min(len(lines), job.exec_start if job.exec_start > 0 else 40)):
         ln = lines[i]
-        if ln.startswith("; total layer number:"):
+        if ln.startswith("; total layer number:") and end_blk is not None:
             n = int(re.findall(r"\d+", ln)[0])
             lines[i] = f"; total layer number: {n + 1}"
-        elif ln.startswith("; max_z_height:"):
+        elif ln.startswith("; max_z_height:") and end_blk is not None:
             try:
                 z = float(ln.split(":")[1])
             except ValueError:
                 z = 0
-            lines[i] = f"; max_z_height: {max(z, res.max_z - 1.0):.2f}"
+            lines[i] = f"; max_z_height: {max(z, end_blk['max_z'] - 1.0):.2f}"
         elif ln.startswith("; model printing time:"):
             m = re.match(r"; model printing time: (.*); total estimated time: (.*)$", ln)
             if m:
@@ -70,35 +82,63 @@ def merged_lines(job: Job, res: Result) -> list[str]:
     _patch_header_filaments(job, lines, use)
 
     # ---- progress M73 -------------------------------------------------------
+    # every M73 counts the time of the blocks still ahead of it
+    starts = [b["line"] for b in blocks]
+    after = [sum(b["time_s"] for b in blocks[k:]) for k in range(len(blocks))]   # from block k on
+
+    def ahead(i):            # seconds of decoration after line i
+        k = 0
+        while k < len(starts) and starts[k] <= i:
+            k += 1
+        return after[k] if k < len(blocks) else 0.0
+
     total = None
     for i in range(job.exec_start, job.insert_at):
         m = M73_RE.match(lines[i])
         if m:
             total = int(m.group(2)) if total is None else max(total, int(m.group(2)))
+    r_at = {}                # original remaining minutes at every block
     if total is not None:
         new_total = total + extra_min
+        k = 0
+        r_last = total
         for i in range(job.exec_start, job.insert_at):
+            while k < len(starts) and starts[k] <= i:
+                r_at[k] = r_last
+                k += 1
             m = M73_RE.match(lines[i])
             if m:
                 r = int(m.group(2))
-                el = total - r
-                lines[i] = f"M73 P{int(100 * el / max(new_total, 1))} R{r + extra_min}"
+                r_last = r
+                add = int(math.ceil(ahead(i) / 60.0))
+                el = new_total - (r + add)
+                lines[i] = f"M73 P{int(100 * el / max(new_total, 1))} R{r + add}"
+        while k < len(starts):
+            r_at[k] = 0 if starts[k] >= job.insert_at else r_last
+            k += 1
 
     # ---- end gcode: never come down onto the decoration --------------------
-    safe = res.max_z + 0.4
-    for i in range(job.insert_at, min(len(lines), job.insert_at + 60)):
-        ln = lines[i]
-        m = re.match(r"^G[01] Z([\d.]+)(.*)$", ln)
-        if m and float(m.group(1)) < safe:
-            lines[i] = f"G1 Z{safe:.2f}{m.group(2)} ; raised by Impasto"
-        if re.match(r"^G[01] .*[XY]", ln):
-            break
+    if end_blk is not None:
+        safe = end_blk["max_z"] + 0.4
+        for i in range(job.insert_at, min(len(lines), job.insert_at + 60)):
+            ln = lines[i]
+            m = re.match(r"^G[01] Z([\d.]+)(.*)$", ln)
+            if m and float(m.group(1)) < safe:
+                lines[i] = f"G1 Z{safe:.2f}{m.group(2)} ; raised by Impasto"
+            if re.match(r"^G[01] .*[XY]", ln):
+                break
 
-    block = res.gcode.rstrip("\n").split("\n")
-    if total is not None:
-        p = int(100 * total / max(total + extra_min, 1))
-        block.insert(1, f"M73 P{p} R{extra_min}")
-    return lines[:job.insert_at] + block + lines[job.insert_at:]
+    out = []
+    prev = 0
+    for k, b in enumerate(blocks):
+        block = b["gcode"].rstrip("\n").split("\n")
+        if total is not None:
+            rem = r_at.get(k, 0) + int(math.ceil(after[k] / 60.0))
+            p = int(100 * (total + extra_min - rem) / max(total + extra_min, 1))
+            block.insert(1, f"M73 P{p} R{rem}")
+        out += lines[prev:b["line"]] + block
+        prev = b["line"]
+    return out + lines[prev:]
 
 
 def _patch_header_filaments(job: Job, lines: list[str], use: dict[int, dict]):
@@ -167,7 +207,8 @@ def build_3mf(job: Job, res: Result, gcode_text: str) -> bytes:
             elif name == f"Metadata/plate_{plate}.gcode.md5":
                 raw = md5.encode()
             elif name == "Metadata/slice_info.config":
-                raw = _patch_slice_info(raw, plate, use, extra_s, colors, types, ids)
+                raw = _patch_slice_info(raw, plate, use, extra_s, colors, types, ids,
+                                        blocks=blocks_of(job, res))
             elif name == f"Metadata/plate_{plate}.json":
                 raw = _patch_plate_json(raw, use, colors)
             zi = zipfile.ZipInfo(name, date_time=info.date_time)
@@ -177,7 +218,7 @@ def build_3mf(job: Job, res: Result, gcode_text: str) -> bytes:
     return out.getvalue()
 
 
-def _patch_slice_info(raw: bytes, plate: int, use, extra_s, colors, types, ids) -> bytes:
+def _patch_slice_info(raw: bytes, plate: int, use, extra_s, colors, types, ids, blocks=None) -> bytes:
     try:
         root = ET.fromstring(raw)
     except ET.ParseError:
@@ -232,12 +273,17 @@ def _patch_slice_info(raw: bytes, plate: int, use, extra_s, colors, types, ids) 
         if lfl is not None and use:
             mx = -1
             for e in lfl.findall("layer_filament_list"):
-                nums = [int(x) for x in e.get("layer_ranges", "").split()]
+                nums = [int(x) for x in re.findall(r"\d+", e.get("layer_ranges", ""))]
                 if nums:
                     mx = max(mx, max(nums))
-            e = ET.SubElement(lfl, "layer_filament_list")
-            e.set("filament_list", " ".join(str(s) for s in sorted(use)))
-            e.set("layer_ranges", f"{mx + 1} {mx + 1}")
+            if not blocks:
+                blocks = [{"end": True, "slots": sorted(use)}]
+            for b in blocks:
+                slots = sorted(set(b.get("slots") or []) & set(use)) or sorted(use)
+                lay = mx + 1 if b.get("end") else int(b.get("layer") or 0)
+                e = ET.SubElement(lfl, "layer_filament_list")
+                e.set("filament_list", " ".join(str(s) for s in slots))
+                e.set("layer_ranges", f"{lay} {lay}")
     ET.indent(root, space="  ")
     return b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8")
 

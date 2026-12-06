@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from impasto import bambu, parse, server, surface
+from impasto import accounts, bambu, parse, server, surface
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = ROOT / "Brille_RIG_MKV_2026_Master_plate_2.gcode.3mf"
@@ -29,6 +29,7 @@ def grid():
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "DATA", tmp_path)
+    monkeypatch.setattr(accounts, "DATA", tmp_path)
     with TestClient(server.app) as c:
         yield c
 

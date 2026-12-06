@@ -49,6 +49,7 @@ const PARAM_UI = [
   ["probe_depth", "param.probeDepth", 0.1, 2, 0.05, "mm", 1, false, "tip.param.probe_depth"],
   ["probe_clear", "param.probeClear", 0.5, 5, 0.1, "mm", 1, false, "tip.param.probe_clear"],
   ["probe_speed", "param.probeSpeed", 1, 20, 1, "mm/s", 1, false, "tip.param.probe_speed"],
+  ["stage_clear", "param.stageClear", 0, 1, 0.05, "mm", 1, false, "tip.param.stage_clear"],
 ];
 const PARAM_BOOL = [
   ["dir_opt", "param.dirOpt", "tip.param.dir_opt"],
@@ -56,6 +57,7 @@ const PARAM_BOOL = [
   ["stack", "param.stack", "tip.param.stack"],
   ["use_filament_flow_ratio", "param.useFilamentFlow", "tip.param.use_filament_flow_ratio"],
   ["probe", "param.probe", "tip.param.probe"],
+  ["staged", "param.staged", "tip.param.staged"],
 ];
 
 const app = {
@@ -73,16 +75,43 @@ const app = {
 };
 window.impasto = app;
 
+// Embedded in a design tool (augenrahmen Designer): ?embed=designer&job=<fid>&plate=<n>.
+// The tool owns the files – the file bar is hidden, the last opened job is not remembered,
+// every saved design and every generated result is posted to the parent window.
+const QS = new URLSearchParams(location.search);
+const EMBED = QS.get("embed") || "";
+const toParent = (msg) => { if (EMBED && window.parent !== window) window.parent.postMessage({ source: "impasto", fid: app.fid, plate: app.plate, ...msg }, "*"); };
+if (EMBED) document.body.classList.add("embed");
+
 // ------------------------------------------------------------------ helpers
+// Backend: "" = same origin (local installation, Impasto serves this page itself). A hosting page
+// may set globalThis.IMPASTO_API (e.g. https://api.augenrahmen.de/studio/impasto-api, which maps to
+// /api/…) and globalThis.IMPASTO_LOGIN (where to sign in when the backend answers 401).
+const API_BASE = String(globalThis.IMPASTO_API || "").replace(/\/$/, "");
+const apiUrl = (path) => (API_BASE ? API_BASE + path.replace(/^\/api/, "") : path);
+let SERVER = { printer: true };            // capabilities from /api/version
 async function api(path, opts = {}) {
   const headers = Object.assign({ "X-Impasto-Lang": getLang() }, opts.headers || {});
-  const r = await fetch(path, { ...opts, headers });
+  const r = await fetch(apiUrl(path), { ...opts, headers, credentials: API_BASE ? "include" : "same-origin" });
   if (!r.ok) {
+    if (r.status === 401 && globalThis.IMPASTO_LOGIN) showLogin();
     let msg = r.statusText;
-    try { const j = await r.json(); msg = j.detail || msg; } catch {}
-    throw new Error(msg);
+    try { const j = await r.json(); msg = j.detail || j.error || msg; } catch {}
+    throw new Error(msg || `HTTP ${r.status}`);
   }
   return r;
+}
+function showLogin() {
+  if (document.querySelector(".login-gate")) return;
+  const box = document.createElement("div"); box.className = "login-gate";
+  const p = document.createElement("p"); p.textContent = t("login.required");
+  const a = document.createElement("a"); a.className = "btn primary"; a.textContent = t("btn.login");
+  a.href = globalThis.IMPASTO_LOGIN;
+  box.append(p, a); document.body.append(box);
+}
+// hosted without a printer (the backend reports printer: false): only download the files
+function hidePrinter() {
+  for (const el of [$("sendBtn"), $("printerBox")?.closest("section"), $("amsSync")?.closest(".row")]) if (el) el.style.display = "none";
 }
 
 function status(msg, cls = "") { const s = $("status"); s.textContent = msg; s.className = "status " + cls; }
@@ -304,9 +333,19 @@ function renderGenStats() {
   const stackInfo = stk > 0.5
     ? `<span title="${t("stats.stackedTip")}">${t("stats.stacked")} <b>${stk.toFixed(0)} mm</b></span>`
     : "";
+  // mid-print stops (staged): only worth a line when there is more than the end
+  const sg = st.stages || [];
+  const stageTip = sg.map(s => `${s.end ? t("stats.stageEnd") : "L" + s.layer} (Z ${(+s.z).toFixed(2)}): ${s.strokes} · ${s.toolchanges} · ${fmtTime(s.time_s)}`).join("\n");
+  const stageInfo = (sg.length > 1 || (sg.length === 1 && !sg[0].end))
+    ? `<span title="${esc(t("stats.stagesTip") + "\n" + stageTip)}">${t("stats.stages")} <b>${sg.map(s => s.end ? t("stats.stageEnd") : "L" + s.layer).join(" · ")}</b></span>` : "";
+  const un = +st.unreachable_mm || 0;
+  const unreachInfo = un > 0.05
+    ? `<span style="color:var(--acc)" title="${esc(t("stats.unreachTip"))}">${t("stats.unreach")} <b>${un.toFixed(1)} mm</b></span>` : "";
+  const warnInfo = (st.stage_warnings || []).length
+    ? `<span style="color:var(--acc)" title="${esc(st.stage_warnings.join("\n"))}">${t("stats.stageWarn")} <b>${st.stage_warnings.length}</b></span>` : "";
   $("statsBar").innerHTML = `<span>NON-PLANAR</span><b>${fmtTime(st.time_s)}</b>
     <span>${t("stats.toolchanges")} <b>${st.toolchanges}</b></span><span>${t("stats.purge")} <b>${(st.purge_mm3 / 1000).toFixed(2)} cm³</b></span>
-    ${parts.join(" ")}<span>Z ${st.min_z.toFixed(2)}–${st.max_z.toFixed(2)}</span>${stackInfo}${travelInfo}${retrInfo}${touchInfo}${dirInfo}${downInfo}<span>${t("stats.linesMs", { lines: app.gen.lines, ms: st.gen_ms })}</span>
+    ${parts.join(" ")}<span>Z ${st.min_z.toFixed(2)}–${st.max_z.toFixed(2)}</span>${stageInfo}${unreachInfo}${warnInfo}${stackInfo}${travelInfo}${retrInfo}${touchInfo}${dirInfo}${downInfo}<span>${t("stats.linesMs", { lines: app.gen.lines, ms: st.gen_ms })}</span>
     ${st.collisions == null ? "" : `<span style="color:${st.collisions ? "var(--err,#ff3b30)" : "var(--ok,#6c6)"}">${t("stats.collisions")} <b>${st.collisions}</b> · ${st.coll_ms} ms</span>`}`;
 }
 
@@ -362,7 +401,7 @@ function showCollisions(coll) {
 function markStale() {
   if (app.gen && !app.genStale) {
     app.genStale = true;
-    v3.clear("gcode"); v3.clear("travel"); v3.clear("marker"); v3.clear("coll"); v3.clear("cuts");
+    v3.clear("gcode"); v3.clear("travel"); v3.clear("marker"); v3.clear("coll"); v3.clear("cuts"); v3.clear("unreach");
     $("playbar").classList.add("hidden");
     $("codeView").classList.add("hidden");
   }
@@ -441,7 +480,8 @@ async function openFile(fid, plate) {
     const t0 = performance.now();
     const meta = await (await api(`/api/job/${fid}?plate=${plate}`)).json();
     app.fid = fid; app.plate = plate; app.meta = meta;
-    localStorage.setItem("impasto.last", JSON.stringify({ fid, plate }));
+    if (!EMBED) localStorage.setItem("impasto.last", JSON.stringify({ fid, plate }));
+    document.body.classList.toggle("surface", meta.kind === "surface");
     // design
     let design = null;
     try { design = await (await api(`/api/job/${fid}/design?plate=${plate}`)).json(); } catch {}
@@ -454,7 +494,7 @@ async function openFile(fid, plate) {
     app.gen = null; app.genStale = true;
     app.lastSlot = design?.lastSlot ?? pickContrastSlot();
     $("exp3mf").disabled = $("expGcode").disabled = true;
-    $("sendBtn").disabled = false;      // generates on demand
+    $("sendBtn").disabled = meta.kind === "surface";      // generates on demand
     await loadGrid();
     await selectHeadForJob();
     syncMaskUi();
@@ -462,7 +502,9 @@ async function openFile(fid, plate) {
     renderParams();
     renderProps();
     editor.fit();
-    status(t("status.loaded", { filename: meta.filename, printer: meta.printer, layers: meta.layers, z: meta.max_z.toFixed(2), s: ((performance.now() - t0) / 1000).toFixed(1) }), "ok");
+    if (meta.kind === "surface") status(t("status.surface", { name: meta.filename }), "ok");
+    else status(t("status.loaded", { filename: meta.filename, printer: meta.printer, layers: meta.layers, z: meta.max_z.toFixed(2), s: ((performance.now() - t0) / 1000).toFixed(1) }), "ok");
+    toParent({ type: "ready", kind: meta.kind, filaments: meta.filaments, design: designBody() });
     $("dropHint").classList.add("hidden");
     loadOriginal();
     app.variantName = null;
@@ -517,6 +559,10 @@ async function saveDesign() {
   const body = designBody();
   try { await api(`/api/job/${app.fid}/design?plate=${app.plate}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); }
   catch (e) { console.warn("save failed", e); }
+  const paths = EMBED && app.meta?.kind === "surface" ? allDesignLines().map(({slot,closed,order,pts}) => ({
+    slot, closed:!!closed, order:order|0, pts:pts.map(p=>p.map(v=>+v.toFixed(3)))
+  })) : undefined;
+  toParent({ type: "design", design: body, paths });
 }
 
 // ------------------------------------------------------------------ variants
@@ -1258,6 +1304,7 @@ function renderParams() {
 // ------------------------------------------------------------------ printer
 let pStatusT = null;
 async function loadPrinter() {
+  if (SERVER.printer === false) return;
   try {
     const p = await (await api("/api/printer")).json();
     $("pIp").value = p.ip || "";
@@ -1307,6 +1354,7 @@ $("pTest").onclick = async () => {
 
 function pollPrinter() {
   clearInterval(pStatusT);
+  if (SERVER.printer === false) return;
   pStatusT = setInterval(async () => {
     if (!app.fid) return;
     try {
@@ -1390,14 +1438,16 @@ async function _generate() {
     res.flagsArr = res.flags ? Uint8Array.from(atob(res.flags), ch => ch.charCodeAt(0)) : null;
     res.codeLines = res.gcode.split("\n");
     app.gen = res; app.genStale = false;
-    $("exp3mf").disabled = $("expGcode").disabled = false;
-    $("sendBtn").disabled = false;
+    $("exp3mf").disabled = $("expGcode").disabled = app.meta.kind === "surface";
+    $("sendBtn").disabled = app.meta.kind === "surface";
     renderGenStats();
     showTab("3d");
     v3.clear("design");
     v3.setGcode(res.movesArr, app.params.line_width, $("v3Travel").checked, res.flagsArr, res.retracts,
       { down: $("v3Down").checked, retr: $("v3Retr").checked, touches: res.touches || [] });
     showCollisions(res.collisions);
+    v3.setUnreachable(res.stats.unreachable || []);
+    v3.show("unreach", $("v3Coll").checked);
     v3.setCuts(res.stats.cuts);
     v3.show("cuts", $("v3Cuts").checked);
     editor.render();
@@ -1408,6 +1458,7 @@ async function _generate() {
     updatePlay(n);
     status(t("status.generated", { lines: res.lines, time: fmtTime(res.stats.time_s) }), "ok");
     saveDesign();
+    toParent({ type: "generated", stats: res.stats, moves: res.moves, lineWidth: app.params.line_width, colors: app.meta.filaments.map((f) => f.color) });
   } catch (e) {
     status(e.message, "err"); toast(e.message, true);
     app.genStale = true;
@@ -1419,7 +1470,7 @@ async function exportFile(fmt) {
   if (!app.gen || app.genStale) await generate();
   if (!app.gen || app.genStale) return;
   const a = document.createElement("a");
-  a.href = `/api/job/${app.fid}/export?plate=${app.plate}&fmt=${fmt}`;
+  a.href = apiUrl(`/api/job/${app.fid}/export?plate=${app.plate}&fmt=${fmt}`);
   a.download = "";
   document.body.appendChild(a); a.click(); a.remove();
   toast(t("toast.exportStarted"));
@@ -1479,7 +1530,7 @@ $("v3Travel").onchange = (e) => v3.show("travel", e.target.checked);
 $("v3Code").onchange = (e) => { $("codeView").classList.toggle("hidden", !e.target.checked || !app.gen || app.genStale); updatePlay(+$("playSlider").value); };
 $("v3Zmin").onchange = () => loadOriginal();
 $("v3Xray").onchange = (e) => v3.setXray(e.target.checked);
-$("v3Coll").onchange = (e) => v3.show("coll", e.target.checked);
+$("v3Coll").onchange = (e) => { v3.show("coll", e.target.checked); v3.show("unreach", e.target.checked); };
 $("v3Cuts").onchange = (e) => v3.show("cuts", e.target.checked);
 $("v3Down").onchange = (e) => v3.setDown(e.target.checked);
 $("v3Retr").onchange = (e) => v3.show("retr", e.target.checked);
@@ -1549,6 +1600,16 @@ window.addEventListener("keydown", (e) => {
   }
 });
 window.addEventListener("beforeunload", () => { if (app.fid) navigator.sendBeacon && saveDesign(); });
+// parent (design tool) → Impasto
+window.addEventListener("message", async (ev) => {
+  const m = ev.data;
+  if (!EMBED || !m || m.target !== "impasto") return;
+  // the parent has flushed the old design itself (all coats share one surface job: saving
+  // here would write the previous coat over the one the parent just put in place)
+  if (m.type === "open") { clearTimeout(saveT); app.fid = null; await openFile(m.fid, m.plate || 1); }
+  else if (m.type === "generate") generate();
+  else if (m.type === "flush") { await saveDesign(); toParent({ type: "flushed", design: designBody() }); }
+});
 
 // ------------------------------------------------------------------ language
 function markLangButtons() {
@@ -1580,16 +1641,20 @@ markLangButtons();
 syncSurfaceUi();
 updateDesignStats();
 (async function init() {
+  try { SERVER = await (await api("/api/version")).json(); } catch {}
+  if (SERVER.printer === false) hidePrinter();
+  if (SERVER.retention_days) $("fileSel").dataset.tip = t("hint.retention", { days: SERVER.retention_days });
   loadPrinter();
   pollPrinter();
   try {
     await Promise.all([refreshFiles(), loadHeads()]);
+    if (QS.get("job")) { await openFile(QS.get("job"), +(QS.get("plate") || 1)); return; }
     let last = null;
     try { last = JSON.parse(localStorage.getItem("impasto.last") || localStorage.getItem("npg.last") || "null"); } catch {}
     const f = (last && app.files.find(x => x.id === last.fid)) || app.files[0];
     if (f) {
       $("fileSel").value = f.id;
       await openFile(f.id, last && last.fid === f.id ? last.plate : f.plates[0]);
-    } else status(t("status.loadHint"));
+    } else status(t("status.loadHint") + (SERVER.retention_days ? " " + t("hint.retention", { days: SERVER.retention_days }) : ""));
   } catch (e) { status(e.message, "err"); }
 })();

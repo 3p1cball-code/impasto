@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from impasto import printer, server
+from impasto import accounts, printer, server
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = ROOT / "Brille_RIG_MKV_2026_Master_plate_2.gcode.3mf"
@@ -18,6 +18,7 @@ pytestmark = pytest.mark.skipif(not SAMPLE.exists(), reason="sample missing")
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "DATA", tmp_path)
+    monkeypatch.setattr(accounts, "DATA", tmp_path)
     monkeypatch.setattr(printer, "DATA", tmp_path)
     with TestClient(server.app) as c:
         yield c

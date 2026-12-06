@@ -137,3 +137,15 @@ summary .info-i { vertical-align: -2px; margin-left: 5px; }
 .filend { color: var(--dim); font-size: 11px; margin-top: 6px; display: flex; align-items: center; gap: 5px; }
 .filend .sw { width: 10px; height: 10px; }
 ::-webkit-scrollbar { width: 8px; height: 8px; } ::-webkit-scrollbar-thumb { background: #2b2d31; }
+
+/* embedded in a design tool (?embed=…): the tool owns the files */
+body.embed .filebar { display: none; }
+body.embed .brand .logo { font-size: 11px; }
+/* surface job (design-tool geometry, no print yet): nothing to export or send */
+body.surface #exp3mf, body.surface #expGcode, body.surface #sendBtn { display: none; }
+
+/* hosted: sign-in required (see showLogin in main.js) */
+.login-gate { position: fixed; inset: 0; z-index: 50; display: grid; place-content: center; gap: 14px; justify-items: center;
+  background: rgba(10, 10, 10, .88); text-align: center; padding: 24px; }
+.login-gate p { max-width: 420px; line-height: 1.5; }
+.login-gate a { text-decoration: none; }

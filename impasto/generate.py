@@ -71,6 +71,10 @@ class Params:
     probe_clear: float = 1.5      # mm – the touch starts at least this far above the planned
                                   # surface (the whole descent is a guarded G380 move)
     probe_speed: float = 5.0      # mm/s touch speed
+    # stages: decoration the head cannot reach at the end is printed at an earlier layer
+    # change, while the parts around it are still low (see impasto.stages)
+    staged: bool = False
+    stage_clear: float = 0.1      # mm – the next planar layer stays this far above a stage's beads
     # old keys dir_min_len / dir_max_parts / dir_smooth are ignored on purpose:
     # their old defaults (1.5 / 6 / 0.8) hid real dips and left downhill lines.
 
@@ -123,6 +127,8 @@ class Result:
     flags: np.ndarray | None = None      # (N,) uint8 per move: FLAG_DOWN / FLAG_COAST / FLAG_WIPE
     retracts: np.ndarray | None = None   # (R, 3) float32 where the nozzle retracted
     touches: np.ndarray | None = None    # (T, 3) float32 touch-off points (x, y, planned surface z)
+    hnp: np.ndarray | None = None        # top of the printed non-planar beads per grid cell
+    stages: list | None = None           # staged result: one block per layer change (see stages.py)
 
 
 class Writer:
@@ -174,7 +180,13 @@ FLAG_TOUCH = 8       # touch-off move (G380 down to the part, G92)
 
 
 def generate(job: Job, tp: Toolpaths, g: Grid, paths: list[dict], params: Params, *,
-             layer_num: int | None = None) -> Result:
+             layer_num: int | None = None, hnp: np.ndarray | None = None,
+             handoff: dict | None = None) -> Result:
+    """``hnp``: beads printed by earlier stages (lines are laid onto them).
+    ``handoff``: the block goes into the middle of the print (impasto.stages) – no layer
+    change of its own, and at the end the filament, retraction, temperature, fan and the
+    nozzle position are given back as the print left them (keys x y z slot retracted fan
+    temp abs_e e feature line_width layer layer_z)."""
     p = params
     if g.ZN is None:
         surface.analyze(g)
@@ -190,7 +202,8 @@ def generate(job: Job, tp: Toolpaths, g: Grid, paths: list[dict], params: Params
     num = ndimage.gaussian_filter(np.where(valid, g.H, 0.0), sig, mode="constant")
     den = ndimage.gaussian_filter(valid.astype(np.float64), sig, mode="constant")
     HA = np.where(den > 0.2, num / np.maximum(den, 1e-9), np.nan).astype(np.float32)
-    HNP = np.full_like(g.H, -np.inf)          # top of already printed non-planar beads
+    HNP = (np.array(hnp, dtype=np.float32, copy=True) if hnp is not None and hnp.shape == g.H.shape
+           else np.full_like(g.H, -np.inf))  # top of already printed non-planar beads
     # warp allowance: the real part may sit higher than the G-code says
     WL = warp_lift(g, p.warp_ends, p.warp_edge, p.warp_edge_width)
     if WL is not None:
@@ -277,14 +290,19 @@ def generate(job: Job, tp: Toolpaths, g: Grid, paths: list[dict], params: Params
              "short_travels": 0, "wipe_mm": 0.0, "coast_mm": 0.0, "self_lift_mm": 0.0,
              "slowed_mm": 0.0, "batches": 0, "precedences": 0, "touches": 0, "touch_skipped": 0}
 
-    W.emit("; ===== NON-PLANAR LAYER (Impasto) START =====")
-    W.emit("; CHANGE_LAYER")
-    W.emit(f"; Z_HEIGHT: {_f(zn_max + off)}")
-    W.emit(f"; LAYER_HEIGHT: {_f(off)}")
-    W.emit(f"; layer num/total_layer_count: {layer_num + 1}/{total_layers}")
-    W.emit("; update layer progress")
-    W.emit(f"M73 L{layer_num + 1}")
-    W.emit(f"M991 S0 P{layer_num} ;notify layer change")
+    if handoff is None:
+        W.emit("; ===== NON-PLANAR LAYER (Impasto) START =====")
+        W.emit("; CHANGE_LAYER")
+        W.emit(f"; Z_HEIGHT: {_f(zn_max + off)}")
+        W.emit(f"; LAYER_HEIGHT: {_f(off)}")
+        W.emit(f"; layer num/total_layer_count: {layer_num + 1}/{total_layers}")
+        W.emit("; update layer progress")
+        W.emit(f"M73 L{layer_num + 1}")
+        W.emit(f"M991 S0 P{layer_num} ;notify layer change")
+    else:
+        # inside the print: no layer change of its own, the layer counter stays as it is
+        W.emit(f"; ===== NON-PLANAR STAGE (Impasto) START: after layer {layer_num + 1}, "
+               f"Z {_f(float(handoff.get('layer_z', base_z)))} =====")
     W.emit("; FEATURE: Top surface")
     W.emit(f"; LINE_WIDTH: {_f(w)}")
     W.emit("G90")
@@ -294,6 +312,9 @@ def generate(job: Job, tp: Toolpaths, g: Grid, paths: list[dict], params: Params
         W.emit("; impasto: touch-off is on - Z is re-zeroed on the part (G380 S3 + G92) at every touch")
 
     retracted = retract_len.get(cur_slot, 0.8)   # Bambu wipes+retracts at the end of the last layer
+    if handoff is not None:
+        retracted = max(0.0, float(handoff.get("retracted", retracted)))   # as the print left it
+    cur_temp = None                                  # last nozzle temperature this block set
     safe_z = zn_max + max(p.hop, 0.4) + 0.4
     W.emit(f"G1 Z{_f(safe_z)} F1200 ; lift above the part")
     W.z = safe_z
@@ -570,6 +591,42 @@ def generate(job: Job, tp: Toolpaths, g: Grid, paths: list[dict], params: Params
 
     first = True
     tc_count = 0
+
+    def change_to(slot, fan=True):
+        """filament change, rendered by the printer's own template"""
+        nonlocal retracted, last_line, cur_slot, tc_count, cur_temp
+        lift = max(W.z or 0, zn_max + 1.0)
+        if retracted <= 0:
+            retract(cur_slot)
+        W.move(z=lift, f=1200)
+        tc_count += 1
+        pv0 = toolchange.purge_volume(job, cur_slot, slot) * p.purge_factor
+        txt, pv = toolchange.render_change(
+            job, cur_slot, slot, max_layer_z=max(base_z, max_z_seen), layer_z=zn_max + off,
+            layer_num=layer_num, pos=(W.x or 0, W.y or 0, W.z or 0), toolchange_count=tc_count,
+            purge_vol=max(p.min_purge, pv0))
+        tc_line = len(W.lines)
+        W.emit("; FilamentChangeGCodeStart")
+        for ln in txt.rstrip("\n").split("\n"):
+            W.emit(ln)
+        W.emit("; FilamentChangeGCodeEnd")
+        W.moves.append((2, slot, W.x or 0, W.y or 0, W.z or 0, W.x or 0, W.y or 0, W.z or 0, tc_line))
+        W.flags.append(0)
+        stats["toolchanges"] += 1
+        stats["purge_mm3"] += pv
+        fvs = job.float_at("filament_max_volumetric_speed", slot, 2.0) or 2.0
+        stats["time_s"] += 50.0 + pv / fvs
+        # position after the template: unknown XY near the purge chute, Z at max_layer_z+3
+        W.x, W.y = -13.5, 90.0
+        W.z = max(base_z, max_z_seen) + 3.0
+        W.f = None
+        retracted = job.float_at("retract_length_toolchange", slot, 2.0) + p.prime
+        last_line = None
+        cur_slot = slot
+        cur_temp = float(temps[slot]) if slot < len(temps) else None
+        if fan:
+            fan_cmd(slot)
+
     for (slot, bkeys) in batches:
         bset = set(bkeys)
         bidx = [j for j, it in enumerate(items) if it["key"] in bset]
@@ -580,39 +637,11 @@ def generate(job: Job, tp: Toolpaths, g: Grid, paths: list[dict], params: Params
         before = sorted((loc[a], loc[b]) for (a, b) in item_before if a in loc and b in loc)
         stats["precedences"] += len(before)
         if slot != cur_slot:
-            # ---- filament change, rendered by the printer's own template ----
-            lift = max(W.z or 0, zn_max + 1.0)
-            if retracted <= 0:
-                retract(cur_slot)
-            W.move(z=lift, f=1200)
-            tc_count += 1
-            pv0 = toolchange.purge_volume(job, cur_slot, slot) * p.purge_factor
-            txt, pv = toolchange.render_change(
-                job, cur_slot, slot, max_layer_z=max(base_z, max_z_seen), layer_z=zn_max + off,
-                layer_num=layer_num, pos=(W.x or 0, W.y or 0, W.z or 0), toolchange_count=tc_count,
-                purge_vol=max(p.min_purge, pv0))
-            tc_line = len(W.lines)
-            W.emit("; FilamentChangeGCodeStart")
-            for ln in txt.rstrip("\n").split("\n"):
-                W.emit(ln)
-            W.emit("; FilamentChangeGCodeEnd")
-            W.moves.append((2, slot, W.x or 0, W.y or 0, W.z or 0, W.x or 0, W.y or 0, W.z or 0, tc_line))
-            W.flags.append(0)
-            stats["toolchanges"] += 1
-            stats["purge_mm3"] += pv
-            fvs = job.float_at("filament_max_volumetric_speed", slot, 2.0) or 2.0
-            stats["time_s"] += 50.0 + pv / fvs
-            # position after the template: unknown XY near the purge chute, Z at max_layer_z+3
-            W.x, W.y = -13.5, 90.0
-            W.z = max(base_z, max_z_seen) + 3.0
-            W.f = None
-            retracted = job.float_at("retract_length_toolchange", slot, 2.0) + p.prime
-            last_line = None
-            cur_slot = slot
-            fan_cmd(slot)
+            change_to(slot)
         elif first:
             t = int(temps[slot]) if slot < len(temps) else 200
             W.emit(f"M104 S{t}")
+            cur_temp = float(t)
             fan_cmd(slot)
         first = False
 
@@ -840,8 +869,45 @@ def generate(job: Job, tp: Toolpaths, g: Grid, paths: list[dict], params: Params
         retract(cur_slot)
     end_z = max(W.z or 0, max_z_seen) + 1.0
     W.move(z=end_z, f=1200)
+    if handoff is not None:
+        # ---- give the print back exactly as it left it ----
+        h = handoff
+        hslot = int(h.get("slot", cur_slot))
+        if 0 <= hslot < n_fil and hslot != cur_slot:
+            change_to(hslot, fan=False)          # back to the filament the print goes on with
+        # the print unretracts what it retracted before the stop: leave exactly that much
+        want = max(0.0, float(h.get("retracted", 0.0)))
+        if abs(retracted - want) > 1e-5:
+            W.emit(f"G1 E{_f(retracted - want, 5)} F1800 ; impasto: retraction back to "
+                   f"{_f(want, 3)} mm as the print left it")
+            retracted = want
+        ht = h.get("temp")
+        if ht is not None and cur_temp is not None and abs(float(ht) - cur_temp) > 0.5:
+            W.emit(f"M109 S{int(round(float(ht)))} ; impasto: print temperature as before")
+            stats["time_s"] += 20.0
+            cur_temp = float(ht)
+        W.emit(h.get("fan") or "M106 P1 S0")
+        hx, hy, hz = float(h["x"]), float(h["y"]), float(h["z"])
+        cx, cy = (W.x if W.x is not None else hx), (W.y if W.y is not None else hy)
+        zs_, zb_ = line_max(cx, cy, hx, hy)
+        tz = max(W.z or 0.0, zs_ + max(p.hop, 1.0), zb_ + p.hop_bead, hz + max(p.hop, 1.0))
+        W.move(z=tz, f=1200)
+        W.move(x=hx, y=hy, f=p.travel_speed * 60)
+        W.move(z=hz, f=600)
+        stats["time_s"] += math.hypot(hx - cx, hy - cy) / p.travel_speed + abs(tz - hz) / 10.0
+        end_z = max(end_z, tz)
+        stats["handoff"] = {"x": round(hx, 3), "y": round(hy, 3), "z": round(hz, 3), "slot": hslot}
     W.emit(f"M204 S{int(job.float_at('default_acceleration', 0, 6000))}")
-    W.emit("; ===== NON-PLANAR LAYER END =====")
+    if handoff is not None:
+        if handoff.get("abs_e"):
+            W.emit("M82")
+            W.emit(f"G92 E{_f(float(handoff.get('e', 0.0)), 5)}")
+        for key in ("feature", "line_width"):
+            if handoff.get(key):
+                W.emit(str(handoff[key]))
+        W.emit("; ===== NON-PLANAR STAGE END =====")
+    else:
+        W.emit("; ===== NON-PLANAR LAYER END =====")
 
     if stats["min_z"] > 1e8:
         stats["min_z"] = 0.0
@@ -863,7 +929,8 @@ def generate(job: Job, tp: Toolpaths, g: Grid, paths: list[dict], params: Params
     fl = np.asarray(W.flags, dtype=np.uint8)
     rt = np.asarray(W.retracts, dtype=np.float32).reshape(-1, 3)
     return Result(gcode="\n".join(W.lines) + "\n", moves=mv, stats=stats, max_z=end_z, end_slot=cur_slot,
-                  flags=fl, retracts=rt, touches=np.asarray(touches, dtype=np.float32).reshape(-1, 3))
+                  flags=fl, retracts=rt, touches=np.asarray(touches, dtype=np.float32).reshape(-1, 3),
+                  hnp=HNP)
 
 
 def _plan_cells(bitems, secs, before, start, weight, size):

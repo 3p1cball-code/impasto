@@ -137,10 +137,8 @@ def _samples(moves: np.ndarray, step: float):
     return sel[rep], x.astype(np.float64), y.astype(np.float64), z.astype(np.float32)
 
 
-def check(grid: Grid, moves: np.ndarray, head: dict, step: float = STEP,
-          max_markers: int = 2000, tip_tol: float = 0.1) -> dict:
-    """tip_tol: how far the flat tip itself may sink into H (use > -z_offset for intended
-    negative offsets). The allowance disk does not apply to the tip."""
+def _head_boxes(head: dict):
+    """(boxes incl. the flat tip as the last one, index of the tip, tip radius)"""
     noz = head.get("nozzle") or {}
     tr = float(noz.get("tip_flat_radius") or 0.2)
     t_boxes = list(head.get("boxes") or [])
@@ -149,24 +147,15 @@ def check(grid: Grid, moves: np.ndarray, head: dict, step: float = STEP,
         h = tr * 0.7      # square inside the flat tip disk (raster adds a cell anyway)
         t_boxes.append({"name": "nozzle_tip", "min": [-h, -h, 0.0], "max": [h, h, 0.0],
                         "nozzle": True})
+    return t_boxes, TIP, tr
+
+
+def _box_specs(head: dict, t_boxes: list[dict], TIP: int, tip_tol: float) -> list[dict]:
+    noz = head.get("nozzle") or {}
     ar = float(noz.get("allowance_radius") or 0.0)
     ah = float(noz.get("allowance_height") or 0.0)
     margin = float(head.get("margin") or 0.0)
     lat = float(head.get("lateral_margin") or 0.0)
-
-    empty = {"head": head.get("id"), "moves": [], "count": 0, "boxes": [], "markers": [],
-             "max_depth": 0.0}
-    if moves is None or len(moves) == 0 or not t_boxes:
-        return empty
-    mi, sx, sy, sz = _samples(np.asarray(moves, dtype=np.float64), step)
-    if len(mi) == 0:
-        return empty
-
-    H = np.nan_to_num(grid.H.astype(np.float32), nan=0.0, neginf=0.0, posinf=0.0)
-    H = np.maximum(H, 0.0)
-    hmax = float(H.max()) if H.size else 0.0
-
-    # box specs
     specs = []
     for bi, b in enumerate(t_boxes):
         mn, mx = b["min"], b["max"]
@@ -181,6 +170,124 @@ def check(grid: Grid, moves: np.ndarray, head: dict, step: float = STEP,
         specs.append(dict(i=bi, clr=float(clr), fine=fine,
                           lx=mn[0] - grow, hx=mx[0] + grow, ly=mn[1] - grow, hy=mx[1] + grow,
                           infx=bool(b.get("infinite_x")), infy=bool(b.get("infinite_y"))))
+    return specs
+
+
+def _obstacles(grid: Grid) -> np.ndarray:
+    H = np.nan_to_num(grid.H.astype(np.float32), nan=0.0, neginf=0.0, posinf=0.0)
+    return np.maximum(H, 0.0)
+
+
+class _Lookup:
+    """Max of H under every box footprint at sample points (shared by check and reach_limit)."""
+
+    def __init__(self, grid: Grid, H: np.ndarray, specs: list[dict]):
+        self.grid, self.H = grid, H
+        self.k = max(1, int(round(COARSE / grid.res)))
+        self.levels = {}
+        for s in specs:
+            res = grid.res if s["fine"] else grid.res * self.k
+            s["ox"] = _offsets(s["lx"], s["hx"], res)
+            s["oy"] = _offsets(s["ly"], s["hy"], res)
+            s["sx"] = None if s["infx"] else s["ox"][1] - s["ox"][0] + 1
+            s["sy"] = None if s["infy"] else s["oy"][1] - s["oy"][0] + 1
+        self.pads = {}
+        for s in specs:
+            p = max(abs(s["ox"][0]), abs(s["ox"][1]), abs(s["oy"][0]), abs(s["oy"][1]))
+            p += max(s["sx"] or 1, s["sy"] or 1)
+            self.pads[s["fine"]] = max(self.pads.get(s["fine"], 1), p)
+
+    def level(self, fine: bool) -> _Level:
+        if fine not in self.levels:
+            grid, H, k = self.grid, self.H, self.k
+            pad = self.pads.get(fine, 1)
+            if fine:
+                self.levels[True] = _Level(H, grid.x0, grid.y0, grid.res, pad)
+            else:
+                ny, nx = H.shape
+                Hp = np.pad(H, ((0, (-ny) % k), (0, (-nx) % k)), constant_values=0.0)
+                C = Hp.reshape(Hp.shape[0] // k, k, Hp.shape[1] // k, k).max(axis=(1, 3))
+                # coarse cell j covers fine cells [j*k, j*k+k) -> centre at x0 + (j*k + (k-1)/2)*res
+                cx0 = grid.x0 + (k - 1) * 0.5 * grid.res
+                cy0 = grid.y0 + (k - 1) * 0.5 * grid.res
+                self.levels[False] = _Level(C, cx0, cy0, grid.res * k, pad)
+        return self.levels[fine]
+
+
+def reach_limit(grid: Grid, x, y, z, head: dict, tip_tol: float = 0.1) -> np.ndarray:
+    """Highest layer Z up to which the head still clears the part at these nozzle positions.
+
+    With the part printed up to a layer at Z (obstacles min(H, Z)), a box with clearance c
+    over a footprint whose highest final cell is v collides iff min(v, Z) > z + c, i.e. iff
+    v > z + c and Z > z + c.  So the limit is z + c of every box that would hit the finished
+    part, inf where nothing ever comes close."""
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    z = np.asarray(z, dtype=np.float32)
+    lim = np.full(len(x), np.inf)
+    t_boxes, TIP, tr = _head_boxes(head)
+    if not len(x) or not t_boxes:
+        return lim
+    H = _obstacles(grid)
+    hmax = float(H.max()) if H.size else 0.0
+    specs = [s for s in _box_specs(head, t_boxes, TIP, tip_tol) if float(z.min()) + s["clr"] < hmax]
+    tip_spec = next((s for s in specs if s["i"] == TIP), None)
+    specs = [s for s in specs if s["i"] != TIP]
+    lk = _Lookup(grid, H, specs)
+    groups: dict[tuple, list[dict]] = {}
+    for s in specs:
+        groups.setdefault((s["fine"], s["sy"], s["sx"]), []).append(s)
+    for (fine, gsy, gsx), lst in groups.items():
+        lv = lk.level(fine)
+        cy, cx = lv.cells(x, y)
+        M = None
+        for s in lst:
+            cand = np.nonzero(z + s["clr"] < hmax)[0]
+            if len(cand) == 0:
+                continue
+            if M is None:
+                M = _maxmap(lv.A, gsy, gsx)
+            ox = 0 if gsx is None else s["ox"][0] + gsx // 2
+            oy = 0 if gsy is None else s["oy"][0] + gsy // 2
+            v = lv.lookup(M, cy[cand], cx[cand], oy, ox, gsy is None, gsx is None)
+            zc = z[cand] + s["clr"]
+            hit = v - zc > 1e-4
+            if hit.any():
+                hc = cand[hit]
+                lim[hc] = np.minimum(lim[hc], zc[hit])
+    if tip_spec is not None:
+        r = int(math.ceil(tr / grid.res))
+        yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
+        fp = np.hypot(xx, yy) * grid.res <= tr + 1e-9
+        Htip = ndimage.maximum_filter(H, footprint=fp, mode="constant", cval=0.0)
+        lv = _Level(Htip, grid.x0, grid.y0, grid.res, 1)
+        cy, cx = lv.cells(x, y)
+        v = lv.lookup(lv.A, cy, cx, 0, 0)
+        zc = z + tip_spec["clr"]
+        hit = v - zc > 1e-4
+        lim[hit] = np.minimum(lim[hit], zc[hit])
+    return lim
+
+
+def check(grid: Grid, moves: np.ndarray, head: dict, step: float = STEP,
+          max_markers: int = 2000, tip_tol: float = 0.1) -> dict:
+    """tip_tol: how far the flat tip itself may sink into H (use > -z_offset for intended
+    negative offsets). The allowance disk does not apply to the tip."""
+    t_boxes, TIP, tr = _head_boxes(head)
+
+    empty = {"head": head.get("id"), "moves": [], "count": 0, "boxes": [], "markers": [],
+             "max_depth": 0.0}
+    if moves is None or len(moves) == 0 or not t_boxes:
+        return empty
+    mi, sx, sy, sz = _samples(np.asarray(moves, dtype=np.float64), step)
+    if len(mi) == 0:
+        return empty
+
+    H = _obstacles(grid)
+    hmax = float(H.max()) if H.size else 0.0
+
+    # box specs
+    specs = _box_specs(head, t_boxes, TIP, tip_tol)
 
     # prune globally: a box can only hit where z + clearance < hmax
     zmin = float(sz.min())
@@ -190,35 +297,8 @@ def check(grid: Grid, moves: np.ndarray, head: dict, step: float = STEP,
     tip_spec = next((s for s in specs if s["i"] == TIP), None)
     specs = [s for s in specs if s["i"] != TIP]
 
-    k = max(1, int(round(COARSE / grid.res)))
-    levels = {}
-
-    def level(fine: bool, pad: int) -> _Level:
-        if fine not in levels:
-            if fine:
-                levels[True] = _Level(H, grid.x0, grid.y0, grid.res, pad)
-            else:
-                ny, nx = H.shape
-                Hp = np.pad(H, ((0, (-ny) % k), (0, (-nx) % k)), constant_values=0.0)
-                C = Hp.reshape(Hp.shape[0] // k, k, Hp.shape[1] // k, k).max(axis=(1, 3))
-                # coarse cell j covers fine cells [j*k, j*k+k) -> centre at x0 + (j*k + (k-1)/2)*res
-                cx0 = grid.x0 + (k - 1) * 0.5 * grid.res
-                cy0 = grid.y0 + (k - 1) * 0.5 * grid.res
-                levels[False] = _Level(C, cx0, cy0, grid.res * k, pad)
-        return levels[False if not fine else True]
-
     # group by raster + footprint size so each max map is built once
-    for s in specs:
-        res = grid.res if s["fine"] else grid.res * k
-        s["ox"] = _offsets(s["lx"], s["hx"], res)
-        s["oy"] = _offsets(s["ly"], s["hy"], res)
-        s["sx"] = None if s["infx"] else s["ox"][1] - s["ox"][0] + 1
-        s["sy"] = None if s["infy"] else s["oy"][1] - s["oy"][0] + 1
-    pads = {}
-    for s in specs:
-        p = max(abs(s["ox"][0]), abs(s["ox"][1]), abs(s["oy"][0]), abs(s["oy"][1]))
-        p += max(s["sx"] or 1, s["sy"] or 1)
-        pads[s["fine"]] = max(pads.get(s["fine"], 1), p)
+    lk = _Lookup(grid, H, specs)
 
     hit_depth = np.zeros(len(mi), dtype=np.float32)       # worst penetration per sample
     hit_any = np.zeros(len(mi), dtype=bool)
@@ -229,7 +309,7 @@ def check(grid: Grid, moves: np.ndarray, head: dict, step: float = STEP,
 
     cell_cache = {}
     for (fine, gsy, gsx), lst in groups.items():
-        lv = level(fine, pads[fine])
+        lv = lk.level(fine)
         if fine not in cell_cache:
             cell_cache[fine] = lv.cells(sx, sy)
         cy, cx = cell_cache[fine]

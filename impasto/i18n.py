@@ -13,6 +13,15 @@ LANG: ContextVar[str] = ContextVar("impasto_lang", default="en")
 MESSAGES: dict[str, dict[str, str]] = {
     "error.file_not_found": {"de": "Datei nicht gefunden", "en": "File not found"},
     "error.empty_file": {"de": "leere Datei", "en": "empty file"},
+    "error.too_large": {"de": "Datei zu groß (höchstens {mb} MB).", "en": "File too large (at most {mb} MB)."},
+    "error.quota_files": {"de": "Höchstens {n} Dateien gleichzeitig – bitte erst eine alte löschen.",
+                          "en": "At most {n} files at a time – please delete an old one first."},
+    "error.quota_storage": {"de": "Speicher voll (höchstens {mb} MB) – bitte alte Dateien löschen.",
+                            "en": "Storage full (at most {mb} MB) – please delete old files."},
+    "error.busy_user": {"de": "Deine vorige Berechnung läuft noch – bitte kurz warten.",
+                        "en": "Your previous computation is still running – please wait a moment."},
+    "error.busy": {"de": "Impasto ist gerade ausgelastet – bitte gleich noch einmal versuchen.",
+                   "en": "Impasto is busy right now – please try again shortly."},
     "error.bad_3mf": {"de": "Kein gültiges 3MF", "en": "Not a valid 3MF"},
     "error.3mf_no_gcode": {
         "de": "Das 3MF enthält keinen G-Code – bitte in Bambu Studio slicen und als .gcode.3mf exportieren.",
@@ -28,6 +37,15 @@ MESSAGES: dict[str, dict[str, str]] = {
                            "en": "Print head {head} unknown."},
     "error.head_unknown_short": {"de": "Druckkopf unbekannt.", "en": "Print head unknown."},
     "error.no_result": {"de": "Erst G-Code erzeugen.", "en": "Generate the G-code first."},
+    "error.surface_no_print": {
+        "de": "Das ist die Vorschau auf der Designer-Geometrie – noch kein Druck. Erst slicen, dann den geslicten Druck mit der Verzierung öffnen.",
+        "en": "This is a preview on the designer geometry – there is no print yet. Slice first, then open the sliced print with this coat.",
+    },
+    "error.no_profile": {
+        "de": "Für die Vorschau wird ein Druckerprofil gebraucht: einmal irgendeinen geslicten Druck dieses Druckers in Impasto laden.",
+        "en": "The preview needs a printer profile: load any sliced print of this printer into Impasto once.",
+    },
+    "error.bad_surface": {"de": "Ungültige Fläche: {ex}", "en": "Invalid surface: {ex}"},
     "error.ip_code_required": {"de": "IP und Access Code nötig",
                                "en": "IP and access code required"},
     "error.access_rejected": {

@@ -16,10 +16,11 @@ The example part in the screenshots is a compostable eyewear front from
 [augenrahmen.de](https://augenrahmen.de) (100 % PHA, printed in Berlin) – see
 [Made with augenrahmen](#made-with-augenrahmen).
 
-> **Self-hosted, no public instance.** This repository is the complete app. There is no hosted
-> service to try – start it locally (see [Quick start](#quick-start)) or on a machine in your own
-> network. The printer connection (FTPS/MQTT, AMS) is designed for a Bambu printer in LAN mode and
-> needs to reach it directly.
+> **Self-hosted or hosted.** This repository is the complete app – start it locally (see
+> [Quick start](#quick-start)) or on a machine in your own network. A hosted instance with free
+> accounts runs at [augenrahmen.de/impasto](https://augenrahmen.de/impasto/) (download only, no
+> printer connection). The printer connection (FTPS/MQTT, AMS) is designed for a Bambu printer in
+> LAN mode and needs to reach it directly, so it exists only in a local installation.
 
 <p align="center">
   <img src="docs/print-preview-3d.png" alt="3D preview of the generated toolpath with the print head" width="100%">
@@ -134,6 +135,19 @@ the one thing this tool is built for.
   this works without reading anything back. Optional cool-down for the touch (`probe_temp`, default
   140 °C, `M109` waits for cooling on Bambu firmware) with re-heating at the purge chute. Off by
   default; test it with a hand on the printer.
+- **Mid-print stops (`staged`)** – for prints where the head cannot reach everything at the end:
+  snow on a low roof next to a tall house, in a lane between two houses. For every point of the
+  design Impasto knows the layer from which its surface is finished (and the next planar layer
+  lies `stage_clear` above the bead) and the last layer at which the print head still clears the
+  part as printed so far – nozzle cone, heater sock, fans and gantry from the head profile, against
+  the height map clipped to that layer. Strokes are cut where those windows stop overlapping and
+  grouped into as few stops as possible (greedy by deadline, optimal). Each stop is generated on
+  the part as it stands then and inserted at that layer change, after Bambu's wipe and retract and
+  before its layer-change G-code; afterwards the filament is changed back and retraction,
+  temperature, fan, feature and nozzle position are handed back exactly as the print left them.
+  Points without any window are left out and shown in orange. When the head reaches everything at
+  the end, the output is the classic single layer, byte for byte. Touch-off only runs in the last
+  stop (a `G92` in the middle would shift the rest of the print).
 - **Slope compensation** – on a slope the flat nozzle face touches its highest point, so the line
   centre gets a thicker bead (tip radius × tan angle). `slope_comp` takes a share of that back while
   the face keeps 0.03 mm clearance; the flow follows the smaller gap.
@@ -201,6 +215,30 @@ systemctl --user enable --now impasto
 
 `deploy/deploy.sh user@host` syncs the working tree to another machine, installs the
 requirements and restarts the service there.
+
+### Hosting for several accounts
+
+Behind an authenticating gateway Impasto keeps every account apart. Set `IMPASTO_GATE_KEY_FILE`;
+then every `/api` request must carry `X-Impasto-Gate` (the key), `X-Impasto-User` (account id) and
+optionally `X-Impasto-Operator: 1` or `X-Impasto-Tier: creator` (larger limits). The gateway sets these headers and must strip them from client
+requests. Files live in `DATA/u/<id>/`, heavy work is queued and metered (`DATA/usage/*.jsonl`),
+direct printing is off. Operations: `GET /api/_ops/stats`, `DELETE /api/_ops/user/{id}`,
+`POST /api/_ops/cleanup` with header `X-Impasto-Ops` (same key) – never forward these paths.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `IMPASTO_GATE_KEY_FILE` | – | shared key with the gateway; switches on multi-account mode |
+| `IMPASTO_PRINTER` | `1` alone, `0` with gateway | direct printing (FTPS/MQTT) |
+| `IMPASTO_PUBLIC_CPU` | – | accounts compute one at a time pinned to this CPU (operator unpinned) |
+| `IMPASTO_UPLOAD_MB`, `IMPASTO_MAX_FILES`, `IMPASTO_STORAGE_MB` | `64`, `20`, `400` | per account (operator: 256 MB upload, no other limits) |
+| `IMPASTO_CREATOR_UPLOAD_MB`, `…_MAX_FILES`, `…_STORAGE_MB` | `256`, `100`, `3000` | per account with `X-Impasto-Tier: creator` |
+| `IMPASTO_RETENTION_DAYS` | `7` | files are deleted this many days after their last use |
+| `IMPASTO_KEEP_USERS` | – | account ids exempt from deletion (e.g. the operator) |
+| `IMPASTO_USAGE_MONTHS` | `12` | usage records are kept this long |
+| `IMPASTO_LEGACY_USER` | – | single-user data found in `DATA/` moves to this account |
+
+A hosting page may set `globalThis.IMPASTO_API` (API base, e.g. a gateway path that maps to `/api`)
+and `globalThis.IMPASTO_LOGIN` (sign-in page shown on 401) before `js/main.js` loads.
 
 ## Workflow
 
@@ -303,13 +341,45 @@ GET  /api/job/{id}/export?plate=2&fmt=3mf     merged download
 GET  /api/job/{id}/exports?plate=2            key figures of earlier exports / sends
 POST /api/job/{id}/send?plate=2               {start} -> FTPS upload (+ MQTT start)
 GET  /api/printer/status                      state, progress, AMS trays
+POST /api/surface                             {name, grid, filaments} -> surface job (no G-code)
+GET  /api/job/{id}/reference                  coarse height map stored with a coat
+POST /api/job/{id}/coats?plate=2              {coats, save} -> locate, shift, merge into the design
 ```
 
 The `X-Impasto-Lang: de|en` header selects the language of backend messages.
 
+## Coats: design before slicing
+
+A design tool that knows the exact geometry (the augenrahmen Designer) can let you decorate a part
+**before** it is sliced and keep that decoration as a *coat*:
+
+1. The tool renders its print mesh from above into a height map in the bed coordinates of its 3MF
+   export and sends it to `POST /api/surface`. That creates a **surface job**: no G-code, the
+   printer configuration (filaments, filament change G-code, flow) comes from the newest sliced
+   upload, the filament colours from the tool. Impasto runs embedded
+   (`/?embed=designer&job=<id>`): file bar hidden, every saved design and every generated result is
+   posted to the parent window. Generating shows the paths; export and send are blocked – there
+   is no print yet.
+2. The tool saves the Impasto design with its model and exports it as `.impasto.json`
+   (`format: "impasto-coat"`: the design, the filament colours and a 0.5 mm reference height map
+   of the exported part). One model can have several coats.
+3. After slicing, `POST /api/job/{id}/coats` puts one or more coats onto the sliced print: the
+   reference map is matched against the print's height map (FFT cross-correlation of the
+   footprint, refined by the height error), so a part that was moved in the slicer is found and the
+   coat is shifted along. Only a confident match moves a coat (footprint overlap > 85 %, median
+   height error < 0.35 mm) – a rotated, tilted or different part leaves it where it was and is
+   reported. Filament slots are mapped by colour, several coats are merged into one layer (later
+   coats on top). The design the print had before is kept as a variant „vor Verzierung …“.
+
 ## Limits
 
-- One decoration pass on top of a normal print – not a general non-planar slicer.
+- One decoration pass on top of a normal print – not a general non-planar slicer. With mid-print
+  stops the pass is split over several layer changes, but each piece still lies on a finished
+  surface.
+- Mid-print stops plan with the part as printed up to a layer seen from above (`min(H, Z)`):
+  exact for walls, conservative under overhangs. Every stop costs two filament changes (to the
+  decoration colour and back). Prints sliced *by object* only get the stop at the end.
+- Coats are located by translation only: rotating or tilting the part in the slicer is not followed.
 - Stacking samples the printed lines at the line centre; two lines that overlap by less than
   ~0.4 line width are not lifted onto each other.
 - The warp allowance is a model (a bow along the long axis, a ramp at the edge), not a measurement.
@@ -328,9 +398,9 @@ The `X-Impasto-Lang: de|en` header selects the language of backend messages.
 .venv/bin/python -m pytest -q
 ```
 
-140 tests cover the G-code parser, height map, path/pattern generation, uphill splitting, the
+168 tests cover the G-code parser, height map, path/pattern generation, uphill splitting, the
 ordering with precedences, wipe/coasting, self-crossings, curve speed, warp allowance, touch-off,
-slope compensation, the
+slope compensation, mid-print stops (on a synthetic winter village sliced like Bambu Studio), the
 collision check, filament changes (rendered against a real Bambu tool-change block), the AMS
 mapping and the HTTP API (including send and variants). The UI has no test runner; a JS syntax
 check and manual browser runs are used instead.

@@ -26,7 +26,7 @@ export class View3D {
     dl.position.set(-60, 80, 160);
     this.scene.add(dl);
     this.groups = {};
-    for (const k of ["bed", "surface", "orig", "design", "gcode", "travel", "marker", "coll", "cuts", "retr"]) {
+    for (const k of ["bed", "surface", "orig", "design", "gcode", "travel", "marker", "coll", "cuts", "retr", "unreach"]) {
       this.groups[k] = new THREE.Group();
       this.scene.add(this.groups[k]);
     }
@@ -362,6 +362,17 @@ export class View3D {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(pos), 3));
     this.groups.cuts.add(new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: 0x6fd3ff, transparent: true, opacity: 0.95, depthTest: false })));
+    this.render();
+  }
+
+  // design points no layer change can reach (staged generation): [[x,y,z]]
+  setUnreachable(pts) {
+    this.clear("unreach");
+    if (pts?.length) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(pts.flat()), 3));
+      this.groups.unreach.add(new THREE.Points(geo, new THREE.PointsMaterial({ color: 0xff9f0a, size: 4, sizeAttenuation: false, depthTest: false })));
+    }
     this.render();
   }
 
